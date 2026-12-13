@@ -1,0 +1,46 @@
+
+name: PS2 USB Mouse Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Build mouse test
+        run: |
+          mkdir -p output
+
+          docker run --rm \
+            -v "$PWD/output:/work" \
+            -w /work \
+            ghcr.io/ps2dev/ps2dev:latest \
+            sh -ec '
+              apk add --no-cache build-base git
+
+              git clone --depth 1 \
+                https://github.com/ps2dev/ps2sdk.git \
+                /tmp/ps2sdk-source
+
+              echo "Searching for mouse examples"
+
+              find /tmp/ps2sdk-source \
+                -iname "*mouse*"
+
+              find "$PS2SDK" \
+                -iname "*mouse*"
+
+              echo "Mouse driver inspection completed"
+            ' 2>&1 | tee output/mouse-test.log
+
+      - name: Upload diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2-Mouse-Diagnostic
+          path: output/
