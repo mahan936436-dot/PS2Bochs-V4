@@ -26,6 +26,23 @@ jobs:
           make extract-src
           make patch-src
 
+      - name: Fix modern C++ compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("ps2-bochs-2.3.5/bochs-2.3.5/config.cc")
+          s = p.read_text(encoding="latin-1")
+
+          old = 'SIM->get_param_string("model", base)->getptr()>0'
+          new = 'SIM->get_param_string("model", base)->getptr()!=0'
+
+          assert s.count(old) == 1, "Unexpected config.cc contents"
+          p.write_text(s.replace(old, new), encoding="latin-1")
+
+          print("C++ pointer comparison fixed successfully")
+          PY
+
       - name: Create bin2s replacement
         run: |
           mkdir -p tools
@@ -51,6 +68,7 @@ jobs:
 
               unsigned long size = 0;
               int c;
+
               while ((c = fgetc(in)) != EOF) {
                   fprintf(out, ".byte 0x%02x\n", c);
                   size++;
