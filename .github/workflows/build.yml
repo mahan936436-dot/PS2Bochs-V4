@@ -46,6 +46,13 @@ jobs:
           s = "#define NEWLIB_PORT_AWARE\n#include <fileio.h>\n" + s
           p.write_text(s, encoding="latin-1")
 
+          p = root / "gui/sdl.cc"
+          s = p.read_text(encoding="latin-1")
+          s = "#include <tamtypes.h>\n#include <kernel.h>\n" + s
+          p.write_text(s, encoding="latin-1")
+
+          print("USB mouse compatibility fixed")
+
           patched = False
 
           for p in root.glob("Makefile*"):
@@ -118,7 +125,7 @@ jobs:
       - name: Download PS2 compiler
         run: docker pull ghcr.io/ps2dev/ps2dev:latest
 
-      - name: Compile Bochs
+      - name: Compile Bochs V4 Mouse
         run: |
           set -o pipefail
 
@@ -163,7 +170,7 @@ jobs:
 
               ls -lh bochs-2.3.5/PS2Bochs.elf
 
-              echo "PS2Bochs build completed successfully"
+              echo "PS2Bochs V4 Mouse build completed"
             ' 2>&1 | tee build.log
 
       - name: Show errors
@@ -185,7 +192,7 @@ jobs:
       - name: Upload ELF
         uses: actions/upload-artifact@v4
         with:
-          name: PS2Bochs-Baseline
+          name: PS2Bochs-V4-Mouse
           path: ps2-bochs-2.3.5/bochs-2.3.5/PS2Bochs.elf
           if-no-files-found: error
           
