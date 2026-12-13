@@ -36,6 +36,9 @@ jobs:
             -w /work/ps2-bochs-2.3.5 \
             ghcr.io/ps2dev/ps2dev:latest \
             sh -ec '
+              apk add --no-cache build-base bash patch perl
+              make --version
+
               mkdir -p "$PS2DEV/SDL/include"
               mkdir -p "$PS2DEV/SDL/lib"
 
