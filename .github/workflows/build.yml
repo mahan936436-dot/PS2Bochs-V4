@@ -26,12 +26,14 @@ jobs:
           make extract-src
           make patch-src
 
-      - name: Fix modern C++ compatibility
+      - name: Fix modern C++ and PS2SDK compatibility
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          p = Path("ps2-bochs-2.3.5/bochs-2.3.5/config.cc")
+          root = Path("ps2-bochs-2.3.5/bochs-2.3.5")
+
+          p = root / "config.cc"
           s = p.read_text(encoding="latin-1")
 
           old = 'SIM->get_param_string("model", base)->getptr()>0'
@@ -41,6 +43,15 @@ jobs:
           p.write_text(s.replace(old, new), encoding="latin-1")
 
           print("C++ pointer comparison fixed successfully")
+
+          p = root / "ps2/PS2Init.cpp"
+          s = p.read_text(encoding="latin-1")
+
+          s = "#define NEWLIB_PORT_AWARE\n#include <fileio.h>\n" + s
+
+          p.write_text(s, encoding="latin-1")
+
+          print("PS2SDK fileio compatibility fixed")
           PY
 
       - name: Create bin2s replacement
