@@ -11,20 +11,55 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Bochs source
+        run: |
+          unzip -o ps2-src-bochs-2.3.5-v3.zip
+          cd ps2-bochs-2.3.5
+          curl -fL --retry 3 \
+            https://downloads.sourceforge.net/project/bochs/bochs/2.3.5/bochs-2.3.5.tar.gz \
+            -o bochs-2.3.5.tar.gz
+          make extract-src
+          make patch-src
+
       - name: Download PS2 compiler
         run: docker pull ghcr.io/ps2dev/ps2dev:latest
 
-      - name: Check PS2SDK
+      - name: Compile Bochs
         run: |
-          docker run --rm ghcr.io/ps2dev/ps2dev:latest sh -c '
-            echo "PS2DEV=$PS2DEV"
-            echo "PS2SDK=$PS2SDK"
-            mips64r5900el-ps2-elf-gcc --version
-            echo "Checking mouse and sound libraries"
-            find "$PS2SDK" -iname "*mouse*" -o -iname "*audsrv*"
-            echo "Checking SDL libraries"
-            find "$PS2DEV" -iname "*sdl*"
-          '
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work/ps2-bochs-2.3.5 \
+            ghcr.io/ps2dev/ps2dev:latest \
+            sh -ec '
+              mkdir -p "$PS2DEV/SDL/include"
+              mkdir -p "$PS2DEV/SDL/lib"
+
+              find "$PS2SDK" -iname "*sdl*"
+
+              SDL_HEADER=$(find "$PS2SDK" -name SDL.h -not -path "*/SDL2/*" | head -n 1)
+              test -n "$SDL_HEADER"
+
+              cp -r "$(dirname "$SDL_HEADER")/." "$PS2DEV/SDL/include/"
+
+              for LIB in libsdl.a libsdlmain.a; do
+                FILE=$(find "$PS2SDK" -name "$LIB" | head -n 1)
+                test -n "$FILE"
+                cp "$FILE" "$PS2DEV/SDL/lib/"
+              done
+
+              make -C bochs-2.3.5 -f Makefile.ps2 config
+              make -C bochs-2.3.5 -f Makefile.ps2 PS2Bochs.elf
+            '
+
+      - name: Upload ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2Bochs-Baseline
+          path: ps2-bochs-2.3.5/bochs-2.3.5/PS2Bochs.elf
+          if-no-files-found: error
           
