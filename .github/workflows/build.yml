@@ -1,9 +1,11 @@
 
-name: PS2Bochs V4 Mouse Fix 2
+name: PS2 USB HID Mouse Test
 
 on:
   workflow_dispatch:
   push:
+    paths:
+      - '.github/workflows/mouse-test.yml'
 
 permissions:
   contents: read
@@ -14,269 +16,686 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Prepare original Bochs source
+      - name: Prepare HID report parser
         run: |
-          unzip -o ps2-src-bochs-2.3.5-v3.zip
-          cd ps2-bochs-2.3.5
-          curl -fL --retry 3 https://downloads.sourceforge.net/project/bochs/bochs/2.3.5/bochs-2.3.5.tar.gz -o bochs-2.3.5.tar.gz
-          make extract-src
-          make patch-src
+          mkdir -p output
 
-      - name: Compatibility patches
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
+          cat > output/hid_parser.h <<'C'
+          #ifndef V4_HID_PARSER_H
+          #define V4_HID_PARSER_H
 
-          root = Path('ps2-bochs-2.3.5/bochs-2.3.5')
+          typedef struct {
+              unsigned short offset;
+              unsigned char size;
+              unsigned char id;
+              unsigned char kind;
+              unsigned char sign;
+          } hid_field;
 
-          p = root/'config.cc'
-          s = p.read_text(encoding='latin-1')
-          p.write_text(s.replace('->getptr()>0','->getptr()!=0'), encoding='latin-1')
+          typedef struct {
+              hid_field fields[64];
+              unsigned short offsets[256];
+              int count;
+              int has_ids;
+          } hid_map;
 
-          p = root/'ps2/PS2Init.cpp'
-          s = p.read_text(encoding='latin-1')
-          p.write_text('#define NEWLIB_PORT_AWARE\n#include <fileio.h>\n'+s, encoding='latin-1')
+          typedef struct {
+              unsigned int page;
+              unsigned int size;
+              unsigned int count;
+              unsigned int id;
+              int minimum;
+          } hid_global;
 
-          for p in root.glob('Makefile*'):
-              if p.is_file():
-                  s = p.read_text(encoding='latin-1')
-
-                  for token in ('$(PS2SDK)/ee/startup/crt0.o','${PS2SDK}/ee/startup/crt0.o','-mno-crt0','-nostartfiles'):
-                      s = s.replace(token,'')
-
-                  s = s.replace(
-                      '-lsdlmain',
-                      '-lsdlmain -lgskit -ldmakit -lkbd -lmouse -lpadx -lmtap -laudsrv'
-                  )
-
-                  p.write_text(s,encoding='latin-1')
-          PY
-
-          mkdir -p tools
-
-          cat > tools/patch_bochs_mouse.py <<'PY'
-          from pathlib import Path
-          import re
-
-          p = Path("ps2-bochs-2.3.5/bochs-2.3.5/gui/sdl.cc")
-          s = p.read_text(encoding="latin-1")
-
-          start = s.index("      case SDL_MOUSEMOTION:")
-          end = s.index("      case SDL_KEYDOWN:", start)
-
-          s = s[:start] + """      case SDL_USEREVENT:
-                  if (sdl_event.user.code == 0x42584d) {
-                    int packed = (int)(long)sdl_event.user.data1;
-                    int dx = (short)(packed & 0xffff);
-                    int dy = (short)((unsigned int)packed >> 16);
-                    int buttons = (int)(long)sdl_event.user.data2;
-                    DEV_mouse_motion_ext(dx, -dy, 0, buttons & 7);
-                  }
-                  break;
-          """ + s[end:]
-
-          p.write_text(s, encoding="latin-1")
-
-          print("Bochs relative mouse event bridge installed")
-          PY
-
-          cat > tools/patch_sdl_mouse.py <<'PY'
-          from pathlib import Path
-
-          p = Path("/tmp/ports/sdl/src/video/ps2sdk/SDL_ps2mouseevents.c")
-          s = p.read_text()
-
-          a = s.index("void PS2_MouseCallback(")
-          b = s.index("/*", s.index("\n}", a)+2)
-
-          s = s[:a] + """void PS2_MouseCallback(int button, int dx, int dy)
+          static int hid_signed(unsigned int v, int n)
           {
-              static int previous = 0;
-              SDL_Event e;
-              unsigned int packed;
+              if (n <= 0 || n >= 32)
+                  return (int)v;
 
-              button &= 7;
+              if (v & (1u << (n - 1)))
+                  v |= ~((1u << n) - 1u);
 
-              if (!dx && !dy && button == previous) return;
-
-              if (dx > 32767) dx = 32767;
-              if (dx < -32768) dx = -32768;
-              if (dy > 32767) dy = 32767;
-              if (dy < -32768) dy = -32768;
-
-              packed = ((unsigned int)dx & 0xffffu) |
-                       (((unsigned int)dy & 0xffffu) << 16);
-
-              memset(&e, 0, sizeof(e));
-
-              e.type = SDL_USEREVENT;
-              e.user.code = 0x42584d;
-              e.user.data1 = (void *)(unsigned long)packed;
-              e.user.data2 = (void *)(unsigned long)button;
-
-              if (SDL_PushEvent(&e) == 0) previous = button;
+              return (int)v;
           }
 
-          """ + s[b:]
+          static int hid_parse(
+              hid_map *map,
+              const unsigned char *data,
+              int length)
+          {
+              hid_global g = {0, 0, 0, 0, 0};
+              hid_global stack[8];
 
-          old = "PS2MouseRead(&mousedata) != 0"
-          assert old in s
+              unsigned int usages[64];
+              unsigned int usage_min = 0;
+              unsigned int usage_max = 0;
 
-          s = s.replace(
-              old,
-              "PS2MouseRead(&mousedata) > 0"
-          )
+              int usage_count = 0;
+              int range = 0;
+              int pos = 0;
+              int sp = 0;
+              int depth = 0;
+              int mouse_depth = 0;
+              int axes = 0;
 
-          s = s.replace(
-              "if (PS2_InitPad() > 0)",
-              "if (PS2_InitPad() == 0)"
-          )
+              memset(map, 0, sizeof(*map));
 
-          s = s.replace(
-              "PS2_WaitPad(port, slot);",
-              "if (padGetState(port, slot) != PAD_STATE_STABLE && padGetState(port, slot) != PAD_STATE_FINDCTP1) return;"
-          )
+              while (pos < length) {
+                  unsigned int prefix = data[pos++];
+                  unsigned int value = 0;
+                  unsigned int tag;
+                  unsigned int type;
+                  unsigned int n;
+                  unsigned int i;
 
-          p.write_text(s)
+                  if (prefix == 0xfe) {
+                      if (pos + 2 > length)
+                          return 0;
 
-          print("SDL raw relative mouse bridge installed")
-          PY
+                      n = data[pos];
+                      pos += 2;
 
-          python3 tools/patch_bochs_mouse.py
+                      if (pos + n > length)
+                          return 0;
 
-          cat > tools/bin2s.c <<'C'
+                      pos += n;
+                      continue;
+                  }
+
+                  n = prefix & 3;
+                  if (n == 3)
+                      n = 4;
+
+                  type = (prefix >> 2) & 3;
+                  tag = prefix >> 4;
+
+                  if (pos + n > length)
+                      return 0;
+
+                  for (i = 0; i < n; i++)
+                      value |= (unsigned int)data[pos++] << (8 * i);
+
+                  if (type == 1) {
+                      switch (tag) {
+                          case 0:
+                              g.page = value;
+                              break;
+                          case 1:
+                              g.minimum = hid_signed(value, n * 8);
+                              break;
+                          case 7:
+                              g.size = value;
+                              break;
+                          case 8:
+                              if (!value || value > 255)
+                                  return 0;
+
+                              g.id = value;
+                              map->has_ids = 1;
+                              break;
+                          case 9:
+                              g.count = value;
+                              break;
+                          case 10:
+                              if (sp >= 8)
+                                  return 0;
+
+                              stack[sp++] = g;
+                              break;
+                          case 11:
+                              if (!sp)
+                                  return 0;
+
+                              g = stack[--sp];
+                              break;
+                      }
+                  }
+
+                  if (type == 2) {
+                      unsigned int u = value;
+
+                      if (n < 4)
+                          u |= g.page << 16;
+
+                      if (tag == 0 && usage_count < 64)
+                          usages[usage_count++] = u;
+
+                      if (tag == 1) {
+                          usage_min = u;
+                          range = 1;
+                      }
+
+                      if (tag == 2)
+                          usage_max = u;
+                  }
+
+                  if (type == 0) {
+                      if (tag == 10) {
+                          depth++;
+
+                          if (!mouse_depth &&
+                              usage_count &&
+                              usages[0] == 0x00010002 &&
+                              value == 1)
+                              mouse_depth = depth;
+                      }
+
+                      if (tag == 12) {
+                          if (mouse_depth == depth)
+                              mouse_depth = 0;
+
+                          if (depth)
+                              depth--;
+                      }
+
+                      if (tag == 8) {
+                          unsigned int base =
+                              map->offsets[g.id];
+
+                          if (g.count > 1024 ||
+                              g.size > 32 ||
+                              base + g.count * g.size > 4096)
+                              return 0;
+
+                          for (i = 0; i < g.count; i++) {
+                              unsigned int u = 0;
+                              int kind = 0;
+
+                              if (i < (unsigned int)usage_count)
+                                  u = usages[i];
+                              else if (range &&
+                                       usage_min + i <= usage_max)
+                                  u = usage_min + i;
+                              else if (usage_count)
+                                  u = usages[usage_count - 1];
+
+                              if (mouse_depth &&
+                                  !(value & 1) &&
+                                  (value & 2)) {
+
+                                  if ((value & 4) &&
+                                      u == 0x00010030) {
+                                      kind = 1;
+                                      axes |= 1;
+                                  }
+
+                                  if ((value & 4) &&
+                                      u == 0x00010031) {
+                                      kind = 2;
+                                      axes |= 2;
+                                  }
+
+                                  if ((value & 4) &&
+                                      u == 0x00010038)
+                                      kind = 3;
+
+                                  if ((u >> 16) == 9 &&
+                                      (u & 0xffff) >= 1 &&
+                                      (u & 0xffff) <= 3)
+                                      kind = 3 + (u & 0xffff);
+                              }
+
+                              if (kind && g.size &&
+                                  map->count < 64) {
+                                  hid_field *f =
+                                      &map->fields[map->count++];
+
+                                  f->offset = base + i * g.size;
+                                  f->size = g.size;
+                                  f->id = g.id;
+                                  f->kind = kind;
+                                  f->sign = g.minimum < 0;
+                              }
+                          }
+
+                          map->offsets[g.id] =
+                              base + g.count * g.size;
+                      }
+
+                      usage_count = 0;
+                      range = 0;
+                  }
+              }
+
+              return axes == 3;
+          }
+
+          static int hid_decode(
+              hid_map *map,
+              const unsigned char *data,
+              int length,
+              int *x,
+              int *y,
+              int *wheel,
+              unsigned int *buttons)
+          {
+              int id = 0;
+              int i;
+              int matched = 0;
+
+              *x = *y = *wheel = 0;
+
+              if (map->has_ids) {
+                  if (length < 1)
+                      return 0;
+
+                  id = *data++;
+                  length--;
+              }
+
+              for (i = 0; i < map->count; i++) {
+                  hid_field *f = &map->fields[i];
+                  unsigned int v = 0;
+                  int j;
+                  int result;
+
+                  if (f->id != id)
+                      continue;
+
+                  if (f->offset + f->size > length * 8)
+                      continue;
+
+                  for (j = 0; j < f->size; j++) {
+                      int bit = f->offset + j;
+
+                      if (data[bit >> 3] & (1 << (bit & 7)))
+                          v |= 1u << j;
+                  }
+
+                  result = f->sign ?
+                      hid_signed(v, f->size) : (int)v;
+
+                  if (f->kind == 1)
+                      *x += result;
+                  else if (f->kind == 2)
+                      *y += result;
+                  else if (f->kind == 3)
+                      *wheel += result;
+                  else {
+                      unsigned int mask =
+                          1u << (f->kind - 4);
+
+                      if (result)
+                          *buttons |= mask;
+                      else
+                          *buttons &= ~mask;
+                  }
+
+                  matched = 1;
+              }
+
+              return matched;
+          }
+
+          #endif
+          C
+
+      - name: Test HID parser
+        run: |
+          cat > output/parser_test.c <<'C'
           #include <stdio.h>
+          #include <string.h>
+          #include <assert.h>
+          #include "hid_parser.h"
 
-          int main(int argc,char **argv) {
+          int main(void)
+          {
+              unsigned char descriptor[] = {
+                  0x05,0x01,0x09,0x02,0xa1,0x01,
+                  0x85,0x01,0x09,0x01,0xa1,0x00,
+                  0x05,0x09,0x19,0x01,0x29,0x03,
+                  0x15,0x00,0x25,0x01,0x75,0x01,
+                  0x95,0x03,0x81,0x02,
+                  0x75,0x05,0x95,0x01,0x81,0x01,
+                  0x05,0x01,0x09,0x30,0x09,0x31,
+                  0x16,0x00,0x80,0x26,0xff,0x7f,
+                  0x75,0x10,0x95,0x02,0x81,0x06,
+                  0xc0,0xc0
+              };
 
-            if(argc!=4) return 1;
+              unsigned char report[] = {
+                  1,1,0x2c,0x01,0x38,0xff
+              };
 
-            FILE *in=fopen(argv[1],"rb");
-            FILE *out=fopen(argv[2],"w");
+              hid_map map;
+              int x,y,wheel;
+              unsigned int buttons = 0;
 
-            if(!in||!out) return 2;
+              assert(hid_parse(&map, descriptor,
+                               sizeof(descriptor)));
 
-            fprintf(out,".data\n.align 6\n.global %s\n%s:\n",argv[3],argv[3]);
+              assert(hid_decode(&map, report,
+                                sizeof(report),
+                                &x,&y,&wheel,&buttons));
 
-            unsigned long n=0;
-            int c;
+              assert(x == 300);
+              assert(y == -200);
+              assert(buttons == 1);
 
-            while((c=fgetc(in))!=EOF){
-              fprintf(out,".byte 0x%02x\n",c);
-              n++;
-            }
+              printf("HID REPORT ID TEST PASSED\n");
+              printf("16 BIT MOVEMENT TEST PASSED\n");
+              printf("BUTTON TEST PASSED\n");
 
-            fprintf(out,".align 2\n.global size_%s\nsize_%s:\n.word %lu\n",argv[3],argv[3],n);
-
-            fclose(in);
-
-            return fclose(out)!=0;
+              return 0;
           }
           C
 
-      - name: Rebuild SDL with USB input and compile Bochs
-        shell: bash
+          gcc -Wall -Wextra \
+            output/parser_test.c \
+            -o output/parser_test
+
+          output/parser_test
+
+      - name: Prepare PS2 HID driver patch
         run: |
-          set -o pipefail
+          cat > output/patch_driver.py <<'PY'
+          from pathlib import Path
 
-          docker run --rm \
-            -v "$PWD:/work" \
-            -w /work \
-            ghcr.io/ps2dev/ps2dev:latest \
-            sh -ec '
-              apk add --no-cache build-base bash patch perl git python3
+          p = Path("/tmp/sdk/iop/usb/mouse/src/ps2mouse.c")
+          s = p.read_text()
 
-              export PATH="$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2DEV/dvp/bin:$PS2SDK/bin"
+          def replace_once(old, new):
+              global s
 
-              gcc -O2 tools/bin2s.c -o /usr/local/bin/bin2s
+              if s.count(old) != 1:
+                  raise RuntimeError("Unexpected source: " + old)
 
-              git clone --depth 1 https://github.com/ps2dev/ps2sdk-ports.git /tmp/ports
+              s = s.replace(old, new, 1)
 
-              git -C /tmp/ports rev-parse HEAD
+          replace_once(
+              '#include "ps2mouse.h"',
+              '#include "ps2mouse.h"\n#include "hid_parser.h"'
+          )
 
-              SDL=/tmp/ports/sdl
+          replace_once(
+              'mouse_data_recv data;',
+              '''mouse_data_recv data;
+            hid_map map;
+            unsigned char report[64];
+            unsigned char descriptor[1024];
+            unsigned int buttons;
+            int interface;
+            int descriptor_length;
+            int boot;
+            int ready;'''
+          )
 
-              export GSKIT="$(dirname "$(dirname "$(find "$PS2DEV" -name gsKit.h | head -n 1)")")"
+          helper = r'''
+          static int find_hid(
+              UsbConfigDescriptor *conf,
+              UsbEndpointDescriptor **ep,
+              int *iface,
+              int *length,
+              int *boot)
+          {
+              unsigned char *p =
+                  (unsigned char *)conf + conf->bLength;
 
-              test -f "$GSKIT/include/gsKit.h"
+              unsigned char *end =
+                  (unsigned char *)conf + conf->wTotalLength;
 
-              mkdir -p "$SDL/lib"
-              mkdir -p "$PS2DEV/SDL/include"
-              mkdir -p "$PS2DEV/SDL/lib"
+              int active = 0;
+              int best = 0;
+              int number = 0;
+              int desc = 0;
+              int priority = 0;
 
-              python3 -c "from pathlib import Path; p=Path(\"/tmp/ports/sdl/src/video/ps2sdk/SDL_ps2USBevents.c\"); s=p.read_text(); old=\"SifExecModuleBuffer(ps2usbd_irx, size_ps2usbd_irx, 0, NULL, &ret);\"; assert old in s; p.write_text(s.replace(old,\"ret = 0; /* USB initialized by Bochs */\"))"
+              while (p + 2 <= end) {
+                  int n = p[0];
 
-              python3 /work/tools/patch_sdl_mouse.py
+                  if (n < 2 || p + n > end)
+                      break;
 
-              echo "Building SDL with keyboard and mouse support"
+                  if (p[1] == 4 && n >= 9) {
+                      active = p[3] == 0 &&
+                               p[5] == 3 &&
+                               p[7] != 1;
 
-              make -C "$SDL/src" \
-                HAVE_INPUT_DEVICES=1 \
-                USE_FREESD=0 \
-                USE_FREESIO2=0 \
-                ENABLE_MTAP=0
+                      number = p[2];
+                      desc = 0;
 
-              test -s "$SDL/lib/libsdl.a"
+                      priority =
+                          (p[6] == 1 && p[7] == 2) ?
+                          2 : 1;
+                  }
 
-              mips64r5900el-ps2-elf-nm "$SDL/lib/libsdl.a" > /tmp/sdl-symbols.txt
+                  if (active && p[1] == 0x21 && n >= 9) {
+                      int j;
 
-              grep -E " T PS2_InitKeyboard$" /tmp/sdl-symbols.txt
+                      for (j = 6; j + 2 < n; j += 3) {
+                          if (p[j] == 0x22)
+                              desc = p[j+1] |
+                                     (p[j+2] << 8);
+                      }
+                  }
 
-              grep -E " T PS2_InitMouse$" /tmp/sdl-symbols.txt
+                  if (active && p[1] == 5 && n >= 7 &&
+                      (p[2] & 0x80) &&
+                      ((p[3] & 3) == 3) &&
+                      desc > 0 && desc <= 1024 &&
+                      priority > best) {
 
-              cp "$SDL/include/"*.h "$PS2DEV/SDL/include/"
+                      *ep = (UsbEndpointDescriptor *)p;
+                      *iface = number;
+                      *length = desc;
+                      *boot = priority == 2;
+                      best = priority;
+                  }
 
-              cp "$SDL/lib/libsdl.a" \
-                 "$SDL/lib/libsdlmain.a" \
-                 "$PS2DEV/SDL/lib/"
+                  p += n;
+              }
 
-              for LIB in libgskit.a libdmakit.a; do
+              return best != 0;
+          }
 
-                FILE=$(find "$PS2DEV" -type f -name "$LIB" | head -n 1)
+          '''
 
-                test -n "$FILE"
+          a = s.index("int ps2mouse_probe(int devId)\n")
+          s = s[:a] + helper + s[a:]
 
-                cp "$FILE" "$PS2DEV/SDL/lib/"
+          a = s.index("int ps2mouse_probe(int devId)\n")
+          b = s.index("int ps2mouse_connect(int devId)\n", a)
 
-              done
+          s = s[:a] + r'''
+          int ps2mouse_probe(int devId)
+          {
+              UsbDeviceDescriptor *d;
+              UsbConfigDescriptor *c;
+              UsbEndpointDescriptor *ep;
+              int iface, len, boot;
 
-              echo "SDL USB input build completed"
+              if (dev_count >= PS2MOUSE_MAXDEV)
+                  return 0;
 
-              make -C ps2-bochs-2.3.5/bochs-2.3.5 \
-                -f Makefile.ps2 config
+              d = sceUsbdScanStaticDescriptor(
+                  devId, NULL, USB_DT_DEVICE);
 
-              make -j2 \
-                -C ps2-bochs-2.3.5/bochs-2.3.5 \
-                -f Makefile.ps2 PS2Bochs.elf
+              if (!d)
+                  return 0;
 
-              ls -lh ps2-bochs-2.3.5/bochs-2.3.5/PS2Bochs.elf
+              c = sceUsbdScanStaticDescriptor(
+                  devId, d, USB_DT_CONFIG);
 
-              echo "PS2Bochs V4 Mouse Fix 2 completed"
+              if (!c)
+                  return 0;
 
-            ' 2>&1 | tee build.log
+              return find_hid(
+                  c, &ep, &iface, &len, &boot);
+          }
 
-      - name: Show errors
-        if: failure()
-        run: |
-          if [ -f build.log ]; then
-            grep -nEi 'error:|undefined reference|cannot find|No rule|multiple definition|not found' build.log || true
-            tail -n 40 build.log
-          fi
+          ''' + s[b:]
 
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: PS2Bochs-Build-Log
-          path: build.log
-          if-no-files-found: ignore
+          a = s.index("int ps2mouse_connect(int devId)\n")
+          b = s.index("  int devLoop;", a)
 
-      - name: Upload ELF
-        uses: actions/upload-artifact@v4
-        with:
-          name: PS2Bochs-V4-Mouse-Fix-2
-          path: ps2-bochs-2.3.5/bochs-2.3.5/PS2Bochs.elf
-          if-no-files-found: error
-          
+          s = s[:b] + \
+              "  int iface, len, boot;\n" + s[b:]
+
+          a = s.index(
+              "  intf = (UsbInterfaceDescriptor *)",
+              a
+          )
+
+          b = s.index("  currDev =", a)
+
+          s = s[:a] + r'''
+            if (!find_hid(conf, &endp,
+                          &iface, &len, &boot))
+                return 1;
+
+          ''' + s[b:]
+
+          s = s.replace(
+              "  UsbInterfaceDescriptor *intf;\n", ""
+          )
+
+          replace_once(
+              "  currDev->configEndp =",
+              """  memset(currDev, 0, sizeof(*currDev));
+            currDev->interface = iface;
+            currDev->descriptor_length = len;
+            currDev->boot = boot;
+            currDev->configEndp ="""
+          )
+
+          s = s.replace(
+              "sizeof(mouse_data_recv)",
+              "sizeof(currDev->report)"
+          )
+
+          a = s.index(
+              "void ps2mouse_config_set(int resultCode, int bytes, void *arg)\n"
+          )
+
+          b = s.index("int ps2mouse_init()", a)
+
+          replacement = r'''
+          static void v4_submit(mouse_dev *d)
+          {
+              sceUsbdInterruptTransfer(
+                  d->dataEndp,
+                  d->report,
+                  d->packetSize,
+                  ps2mouse_data_recv,
+                  d
+              );
+          }
+
+          static void v4_protocol(
+              int result, int bytes, void *arg)
+          {
+              mouse_dev *d = arg;
+
+              (void)result;
+              (void)bytes;
+
+              v4_submit(d);
+          }
+
+          static void v4_descriptor(
+              int result, int bytes, void *arg)
+          {
+              mouse_dev *d = arg;
+
+              if (result != USB_RC_OK ||
+                  bytes <= 0 ||
+                  bytes > sizeof(d->descriptor))
+                  return;
+
+              d->ready = hid_parse(
+                  &d->map,
+                  d->descriptor,
+                  bytes
+              );
+
+              if (!d->ready) {
+                  printf("V4 HID: No relative mouse axes\n");
+                  return;
+              }
+
+              printf("V4 HID: Report descriptor accepted\n");
+
+              if (d->boot) {
+                  int rc = sceUsbdControlTransfer(
+                      d->configEndp,
+                      0x21, 0x0b, 1,
+                      d->interface, 0, NULL,
+                      v4_protocol, d
+                  );
+
+                  if (rc == USB_RC_OK)
+                      return;
+              }
+
+              v4_submit(d);
+          }
+
+          void ps2mouse_config_set(
+              int resultCode, int bytes, void *arg)
+          {
+              mouse_dev *d = arg;
+
+              (void)bytes;
+
+              if (resultCode != USB_RC_OK)
+                  return;
+
+              sceUsbdControlTransfer(
+                  d->configEndp,
+                  0x81,
+                  0x06,
+                  0x2200,
+                  d->interface,
+                  d->descriptor_length,
+                  d->descriptor,
+                  v4_descriptor,
+                  d
+              );
+          }
+
+          void ps2mouse_data_recv(
+              int resultCode, int bytes, void *arg)
+          {
+              mouse_dev *d = arg;
+              int x, y, wheel;
+
+              if (resultCode != USB_RC_OK)
+                  return;
+
+              if (d->ready &&
+                  bytes > 0 &&
+                  bytes <= sizeof(d->report) &&
+                  hid_decode(
+                      &d->map,
+                      d->report,
+                      bytes,
+                      &x, &y, &wheel,
+                      &d->buttons)) {
+
+                  WaitSema(mouse_sema);
+
+                  mouse.x += x;
+                  mouse.y += y;
+                  mouse.wheel += wheel;
+                  mouse.buttons = d->buttons;
+
+                  if (mouse_readmode ==
+                      PS2MOUSE_READMODE_ABS) {
+
+                      if (mouse.x < mousex_min)
+                          mouse.x = mousex_min;
+
+                      if (mouse.x > mousex_max)
+                          mouse.x = mousex_max;
+
+                      if (mouse.y < mousey_min)
+                          mouse.y = mousey_min;
+
+                      if (mouse.y > mousey_max)
+                          mouse.y = mousey_max;
+                  }
+
+                  SignalSema(mouse_sema);
+              }
+
+    
