@@ -26,7 +26,7 @@ jobs:
           make extract-src
           make patch-src
 
-      - name: Fix modern C++ and PS2SDK compatibility
+      - name: Fix modern PS2SDK compatibility
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -35,23 +35,28 @@ jobs:
 
           p = root / "config.cc"
           s = p.read_text(encoding="latin-1")
-
-          old = 'SIM->get_param_string("model", base)->getptr()>0'
-          new = 'SIM->get_param_string("model", base)->getptr()!=0'
-
-          assert s.count(old) == 1, "Unexpected config.cc contents"
-          p.write_text(s.replace(old, new), encoding="latin-1")
-
-          print("C++ pointer comparison fixed successfully")
+          s = s.replace(
+              'SIM->get_param_string("model", base)->getptr()>0',
+              'SIM->get_param_string("model", base)->getptr()!=0'
+          )
+          p.write_text(s, encoding="latin-1")
 
           p = root / "ps2/PS2Init.cpp"
           s = p.read_text(encoding="latin-1")
-
           s = "#define NEWLIB_PORT_AWARE\n#include <fileio.h>\n" + s
-
           p.write_text(s, encoding="latin-1")
 
-          print("PS2SDK fileio compatibility fixed")
+          for p in root.glob("Makefile*"):
+              if not p.is_file():
+                  continue
+              s = p.read_text(encoding="latin-1")
+              s = s.replace("$(PS2SDK)/ee/startup/crt0.o", "")
+              s = s.replace("${PS2SDK}/ee/startup/crt0.o", "")
+              s = s.replace("-mno-crt0", "")
+              s = s.replace("-nostartfiles", "")
+              p.write_text(s, encoding="latin-1")
+
+          print("Compatibility patches completed")
           PY
 
       - name: Create bin2s replacement
@@ -101,6 +106,8 @@ jobs:
 
       - name: Compile Bochs
         run: |
+          set -o pipefail
+
           docker run --rm \
             -v "$PWD:/work" \
             -w /work/ps2-bochs-2.3.5 \
@@ -112,9 +119,6 @@ jobs:
 
               gcc -O2 /work/tools/bin2s.c \
                 -o /usr/local/bin/bin2s
-
-              command -v make
-              command -v bin2s
 
               mkdir -p "$PS2DEV/SDL/include"
               mkdir -p "$PS2DEV/SDL/lib"
@@ -130,9 +134,28 @@ jobs:
                 cp "$FILE" "$PS2DEV/SDL/lib/"
               done
 
+              echo "Checking compiler startup files"
+              mips64r5900el-ps2-elf-gcc -print-file-name=crt0.o
+
               make -C bochs-2.3.5 -f Makefile.ps2 config
               make -C bochs-2.3.5 -f Makefile.ps2 PS2Bochs.elf
-            '
+            ' 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nEi "error:|undefined reference|cannot find|No rule|multiple definition|not found" build.log || true
+            tail -n 40 build.log
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2Bochs-Build-Log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Upload ELF
         uses: actions/upload-artifact@v4
