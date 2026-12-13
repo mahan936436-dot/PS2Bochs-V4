@@ -1,0 +1,222 @@
+
+name: PS2 USB Mouse Driver Fix
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/mouse-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Prepare mouse driver patch
+        run: |
+          mkdir -p output
+
+          cat > output/patch_mouse.py <<'PY'
+          from pathlib import Path
+
+          p = Path("/tmp/sdk/iop/usb/mouse/src/ps2mouse.c")
+          s = p.read_text()
+
+          helper = """
+          static int find_mouse_endpoint(
+              UsbConfigDescriptor *conf,
+              UsbEndpointDescriptor **result)
+          {
+              unsigned char *ptr;
+              unsigned char *end;
+              int mouse_interface = 0;
+
+              ptr = (unsigned char *)conf + conf->bLength;
+              end = (unsigned char *)conf + conf->wTotalLength;
+
+              while (ptr + 2 <= end) {
+                  unsigned int length = ptr[0];
+                  unsigned int type = ptr[1];
+
+                  if (length < 2 || ptr + length > end)
+                      break;
+
+                  if (type == 4 && length >= 9) {
+                      mouse_interface =
+                          ptr[3] == 0 &&
+                          ptr[5] == 3 &&
+                          ptr[6] == 1 &&
+                          ptr[7] == 2;
+                  }
+
+                  if (type == 5 && length >= 7 &&
+                      mouse_interface) {
+                      if ((ptr[2] & 0x80) &&
+                          ((ptr[3] & 3) == 3)) {
+
+                          *result =
+                              (UsbEndpointDescriptor *)ptr;
+
+                          return 1;
+                      }
+                  }
+
+                  ptr += length;
+              }
+
+              return 0;
+          }
+
+          """
+
+          start = s.index("int ps2mouse_probe(int devId)\n")
+
+          s = s[:start] + helper + s[start:]
+
+          start = s.index(
+              "intf = (UsbInterfaceDescriptor *)",
+              s.index("int ps2mouse_probe(int devId)\n")
+          )
+
+          end = s.index("return 1;", start)
+
+          s = s[:start] + """
+            if (!find_mouse_endpoint(conf, &endp))
+                return 0;
+
+            printf("V4: Compatible USB mouse found\\n");
+
+            """ + s[end:]
+
+          start = s.index(
+              "intf = (UsbInterfaceDescriptor *)",
+              s.index("int ps2mouse_connect(int devId)\n")
+          )
+
+          end = s.index("currDev =", start)
+
+          s = s[:start] + """
+            if (!find_mouse_endpoint(conf, &endp))
+                return 1;
+
+            """ + s[end:]
+
+          s = s.replace(
+              "  UsbInterfaceDescriptor *intf;\n",
+              ""
+          )
+
+          s = s.replace(
+              "(dev->bDeviceClass != USB_CLASS_PER_INTERFACE) || ",
+              ""
+          )
+
+          s = s.replace(
+              "currDev->configEndp =",
+              "memset(currDev, 0, sizeof(mouse_dev));\n  currDev->configEndp ="
+          )
+
+          s = s.replace(
+              "char x, y, wheel;",
+              "signed char x, y, wheel;"
+          )
+
+          p.write_text(s)
+
+          print("V4 USB interface scanning patch installed")
+          PY
+
+      - name: Compile patched USB mouse driver
+        shell: bash
+        run: |
+          set -o pipefail
+
+          docker run --rm \
+            -v "$PWD/output:/work" \
+            -w /work \
+            ghcr.io/ps2dev/ps2dev:latest \
+            sh -ec '
+              apk add --no-cache build-base bash git python3
+
+              export PATH="$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2DEV/dvp/bin:$PS2SDK/bin"
+
+              git clone --depth 1 \
+                https://github.com/ps2dev/ps2sdk.git \
+                /tmp/sdk
+
+              export PS2SDKSRC=/tmp/sdk
+
+              git -C /tmp/sdk rev-parse HEAD
+
+              python3 /work/patch_mouse.py
+
+              echo "Compiling patched ps2mouse.irx"
+
+              make -C /tmp/sdk/iop/usb/mouse
+
+              IRX=$(find /tmp/sdk/iop/usb/mouse \
+                -name ps2mouse.irx | head -n 1)
+
+              test -n "$IRX"
+              test -s "$IRX"
+
+              cp "$IRX" /work/ps2mouse-fixed.irx
+
+              cp "$IRX" "$PS2SDK/iop/irx/ps2mouse.irx"
+
+              echo "Building independent mouse test"
+
+              SAMPLE="$PS2SDK/samples/rpc/mouse"
+
+              test -f "$SAMPLE/mouse.c"
+
+              mkdir -p /tmp/mouse-test
+
+              cp -r "$SAMPLE/." /tmp/mouse-test/
+
+              cd /tmp/mouse-test
+
+              make clean || true
+              make
+
+              ELF=$(find . -name "*.elf" | head -n 1)
+
+              test -n "$ELF"
+              test -s "$ELF"
+
+              cp "$ELF" /work/PS2-USB-Mouse-Fixed.elf
+
+              ls -lh /work/PS2-USB-Mouse-Fixed.elf
+
+              echo "Patched mouse test completed"
+
+            ' 2>&1 | tee output/build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          if [ -f output/build.log ]; then
+            grep -nEi 'error:|undefined reference|cannot find|No rule|not found|Traceback' output/build.log || true
+            tail -n 50 output/build.log
+          fi
+
+      - name: Upload patched mouse test
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2-USB-Mouse-Fixed
+          path: |
+            output/PS2-USB-Mouse-Fixed.elf
+            output/ps2mouse-fixed.irx
+          if-no-files-found: error
+
+      - name: Upload diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2-Mouse-Fix-Log
+          path: output/build.log
+          
