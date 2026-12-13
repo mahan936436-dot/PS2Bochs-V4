@@ -36,13 +36,28 @@ jobs:
             -w /work/ps2-bochs-2.3.5 \
             ghcr.io/ps2dev/ps2dev:latest \
             sh -ec '
-              apk add --no-cache build-base bash patch perl
-              make --version
+              apk add --no-cache build-base bash patch perl git
+
+              export PATH="$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2DEV/dvp/bin:$PS2SDK/bin"
+
+              if ! command -v bin2s >/dev/null 2>&1; then
+                BIN2S=$(find "$PS2DEV" -type f -name bin2s | head -n 1)
+                if [ -n "$BIN2S" ]; then
+                  cp "$BIN2S" /usr/local/bin/bin2s
+                  chmod +x /usr/local/bin/bin2s
+                else
+                  git clone --depth 1 https://github.com/ps2dev/ps2sdk.git /tmp/ps2sdk-src
+                  SRC=$(find /tmp/ps2sdk-src -name bin2s.c | head -n 1)
+                  test -n "$SRC"
+                  gcc -O2 "$SRC" -o /usr/local/bin/bin2s
+                fi
+              fi
+
+              command -v make
+              command -v bin2s
 
               mkdir -p "$PS2DEV/SDL/include"
               mkdir -p "$PS2DEV/SDL/lib"
-
-              find "$PS2SDK" -iname "*sdl*"
 
               SDL_HEADER=$(find "$PS2SDK" -name SDL.h -not -path "*/SDL2/*" | head -n 1)
               test -n "$SDL_HEADER"
