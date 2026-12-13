@@ -1,0 +1,30 @@
+
+name: PS2Bochs V4 Build
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download PS2 compiler
+        run: docker pull ghcr.io/ps2dev/ps2dev:latest
+
+      - name: Check PS2SDK
+        run: |
+          docker run --rm ghcr.io/ps2dev/ps2dev:latest sh -c '
+            echo "PS2DEV=$PS2DEV"
+            echo "PS2SDK=$PS2SDK"
+            mips64r5900el-ps2-elf-gcc --version
+            echo "Checking mouse and sound libraries"
+            find "$PS2SDK" -iname "*mouse*" -o -iname "*audsrv*"
+            echo "Checking SDL libraries"
+            find "$PS2DEV" -iname "*sdl*"
+          '
+          
