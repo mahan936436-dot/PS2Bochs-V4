@@ -46,17 +46,31 @@ jobs:
           s = "#define NEWLIB_PORT_AWARE\n#include <fileio.h>\n" + s
           p.write_text(s, encoding="latin-1")
 
+          patched = False
+
           for p in root.glob("Makefile*"):
               if not p.is_file():
                   continue
+
               s = p.read_text(encoding="latin-1")
+
               s = s.replace("$(PS2SDK)/ee/startup/crt0.o", "")
               s = s.replace("${PS2SDK}/ee/startup/crt0.o", "")
               s = s.replace("-mno-crt0", "")
               s = s.replace("-nostartfiles", "")
+
+              if "-lsdlmain" in s:
+                  s = s.replace(
+                      "-lsdlmain",
+                      "-lsdlmain -lgskit -ldmakit"
+                  )
+                  patched = True
+
               p.write_text(s, encoding="latin-1")
 
-          print("Compatibility patches completed")
+          assert patched, "SDL link flags not found"
+
+          print("All compatibility patches completed")
           PY
 
       - name: Create bin2s replacement
@@ -128,17 +142,28 @@ jobs:
 
               cp -r "$(dirname "$SDL_HEADER")/." "$PS2DEV/SDL/include/"
 
-              for LIB in libsdl.a libsdlmain.a; do
-                FILE=$(find "$PS2SDK" -name "$LIB" | head -n 1)
-                test -n "$FILE"
+              for LIB in libsdl.a libsdlmain.a libgskit.a libdmakit.a; do
+                FILE=$(find "$PS2DEV" -type f -name "$LIB" | head -n 1)
+
+                if [ -z "$FILE" ]; then
+                  echo "ERROR: Library not found: $LIB"
+                  exit 1
+                fi
+
+                echo "Found library: $FILE"
                 cp "$FILE" "$PS2DEV/SDL/lib/"
               done
 
-              echo "Checking compiler startup files"
-              mips64r5900el-ps2-elf-gcc -print-file-name=crt0.o
+              echo "All required libraries installed"
 
               make -C bochs-2.3.5 -f Makefile.ps2 config
-              make -C bochs-2.3.5 -f Makefile.ps2 PS2Bochs.elf
+
+              make -j2 -C bochs-2.3.5 \
+                -f Makefile.ps2 PS2Bochs.elf
+
+              ls -lh bochs-2.3.5/PS2Bochs.elf
+
+              echo "PS2Bochs build completed successfully"
             ' 2>&1 | tee build.log
 
       - name: Show errors
