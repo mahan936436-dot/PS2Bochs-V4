@@ -3,6 +3,9 @@ name: PS2 USB Mouse Test
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/mouse-test.yml'
 
 permissions:
   contents: read
@@ -12,8 +15,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Build mouse test
+      - name: Compile official PS2 mouse test
+        shell: bash
         run: |
+          set -o pipefail
           mkdir -p output
 
           docker run --rm \
@@ -21,26 +26,51 @@ jobs:
             -w /work \
             ghcr.io/ps2dev/ps2dev:latest \
             sh -ec '
-              apk add --no-cache build-base git
+              apk add --no-cache build-base bash
 
-              git clone --depth 1 \
-                https://github.com/ps2dev/ps2sdk.git \
-                /tmp/ps2sdk-source
+              export PATH="$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2SDK/bin"
 
-              echo "Searching for mouse examples"
+              SAMPLE="$PS2SDK/samples/rpc/mouse"
 
-              find /tmp/ps2sdk-source \
-                -iname "*mouse*"
+              test -f "$SAMPLE/mouse.c"
 
-              find "$PS2SDK" \
-                -iname "*mouse*"
+              cp -r "$SAMPLE/." /work/
 
-              echo "Mouse driver inspection completed"
-            ' 2>&1 | tee output/mouse-test.log
+              echo "Checking mouse driver"
 
-      - name: Upload diagnostic log
+              test -f "$PS2SDK/iop/irx/ps2mouse.irx"
+              test -f "$PS2SDK/ee/lib/libmouse.a"
+
+              echo "Compiling official mouse example"
+
+              make clean || true
+              make
+
+              ELF=$(find /work -name "*.elf" | head -n 1)
+
+              test -n "$ELF"
+
+              if [ "$ELF" != "/work/PS2-USB-Mouse-Test.elf" ]; then
+                cp "$ELF" /work/PS2-USB-Mouse-Test.elf
+              fi
+
+              ls -lh /work/PS2-USB-Mouse-Test.elf
+
+              echo "Mouse test ELF created successfully"
+
+            ' 2>&1 | tee output/build.log
+
+      - name: Upload mouse test ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS2-USB-Mouse-Test
+          path: output/PS2-USB-Mouse-Test.elf
+          if-no-files-found: error
+
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PS2-Mouse-Diagnostic
-          path: output/
+          name: PS2-Mouse-Test-Log
+          path: output/build.log
+          
